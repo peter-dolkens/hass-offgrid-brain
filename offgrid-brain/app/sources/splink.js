@@ -85,30 +85,68 @@ function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "inverter";
 }
 
-/** The bridge's fast window (GET /fast): SoC and AC load, re-read every few
-    seconds so the brain can shed in time. taken_at is when the bridge read it. */
+/** The bridge's fast window (GET /fast), re-read every few seconds so the brain
+    can shed in time. Every POWER figure the dispatcher reacts to is here on a
+    current bridge: SoC, AC load, battery power, charger state, and each Fronius
+    inverter's AC power. An older bridge only has SoC and load (plus charger);
+    the fields it lacks come back as NONE, so the full document fills them.
+    taken_at is when the bridge read the SP PRO; each inverter has its own. */
 function parseFast(doc, now = Date.now()) {
-  if (!doc || !doc.taken_at) return { soc: NONE, loadKw: NONE };
+  if (!doc || !doc.taken_at) return { soc: NONE, loadKw: NONE, batteryKw: NONE, pvKw: NONE, inverters: [], charger: null, chargerAgeSec: Infinity };
+  const at = doc.taken_at;
+  const soc = reading(doc.battery_soc_percent, at, now);
+  // Positive while charging, as on the full document. Older bridges carry no
+  // battery_kilowatts; amps alone can't give power, so leave it to the full read.
+  const batteryKw = reading(doc.battery_kilowatts, at, now);
+
+  let pvKw = NONE;
+  const inverters = [];
+  const inv = Array.isArray(doc.fronius) ? doc.fronius : [];
+  for (const [n, i] of inv.entries()) {
+    const ok = i && i.healthy && Number.isFinite(i.power_watts);
+    inverters.push({ key: slug(i.name || `inverter_${n + 1}`), powerKw: ok ? reading(i.power_watts / 1000, i.taken_at, now) : NONE });
+  }
+  // As on the full document: PV only when every inverter answered, aged by the oldest.
+  if (inverters.length && inverters.every((i) => Number.isFinite(i.powerKw.value))) {
+    pvKw = { value: inverters.reduce((t, i) => t + i.powerKw.value, 0), ageSec: Math.max(...inverters.map((i) => i.powerKw.ageSec)) };
+  }
+  const charger = typeof doc.charger === "string" && doc.charger ? doc.charger : null;
   return {
-    soc: reading(doc.battery_soc_percent, doc.taken_at, now),
-    loadKw: reading(doc.ac_load_kilowatts, doc.taken_at, now),
+    soc, loadKw: reading(doc.ac_load_kilowatts, at, now), batteryKw, pvKw, inverters,
+    charger, chargerAgeSec: charger ? soc.ageSec : Infinity,
   };
 }
 
 const fresher = (a, b) => (a.ageSec <= b.ageSec ? a : b);
 
-/** Full document and fast window combined: each reading from whichever is newer. */
+/** Full document and fast window combined: each reading from whichever is newer.
+    Energy counters, identity, DC volts and the charge limit only come from the full
+    document; per-inverter power is taken from the fast window when it is newer. */
 function combine(doc, fastDoc, now = Date.now()) {
   const full = parseBridge(doc, now);
   const fast = parseFast(fastDoc, now);
-  return { ...full, soc: fresher(fast.soc, full.soc), loadKw: fresher(fast.loadKw, full.loadKw) };
+  const fastInv = new Map(fast.inverters.map((i) => [i.key, i]));
+  const inverters = full.inverters.map((i) => {
+    const f = fastInv.get(i.key);
+    return f ? { ...i, powerKw: fresher(f.powerKw, i.powerKw) } : i;
+  });
+  const fullLiveAge = full.batteryKw.ageSec;
+  return {
+    ...full,
+    soc: fresher(fast.soc, full.soc),
+    loadKw: fresher(fast.loadKw, full.loadKw),
+    batteryKw: fresher(fast.batteryKw, full.batteryKw),
+    pvKw: fresher(fast.pvKw, full.pvKw),
+    charger: fast.charger && fast.chargerAgeSec <= fullLiveAge ? fast.charger : full.charger,
+    inverters,
+  };
 }
 
 class SplinkPoller {
   constructor({ urls, pollSeconds, fastSeconds, timeoutMs }) {
     this.urls = (urls || []).filter(Boolean);
-    this.pollSeconds = pollSeconds || 15;           // full document: PV, energy totals
-    this.fastSeconds = fastSeconds == null ? 3 : fastSeconds;   // /fast: SoC + load; 0 = off
+    this.pollSeconds = pollSeconds || 15;           // full document: energy totals, identity, fallback for everything
+    this.fastSeconds = fastSeconds == null ? 3 : fastSeconds;   // /fast: every power figure; 0 = off
     this.timeoutMs = timeoutMs || 8000;
     this.doc = null;
     this.fastDoc = null;
@@ -172,7 +210,7 @@ class SplinkPoller {
     return false;
   }
 
-  /** { soc, loadKw, batteryKw, pvKw } each as { value, ageSec }. */
+  /** { soc, loadKw, batteryKw, pvKw, inverters[].powerKw } each as { value, ageSec }, the newer of fast and full. */
   get readings() { return combine(this.doc, this.fastDoc); }
 
   start() {

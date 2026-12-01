@@ -16,6 +16,7 @@ const t = (name, fn) => results.push(Promise.resolve().then(fn).then(
 
 const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "splink-bridge.json"), "utf8"));
 const fastFixture = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "splink-fast.json"), "utf8"));
+const fastPower = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "splink-fast-power.json"), "utf8"));
 const clone = () => JSON.parse(JSON.stringify(fixture));
 const readAt = Date.parse(fixture.sp_pro.live_read_at);
 
@@ -125,6 +126,61 @@ t("combine takes each reading from whichever source is newer, PV from the full d
   // A stale fast window loses to a newer full read.
   const r2 = combine(full, { ...fast, taken_at: "2025-12-31T23:00:00+00:00" }, now);
   assert.strictEqual(r2.soc.value, 50);
+});
+
+t("fast window with power: battery kW, charger and each inverter's power", () => {
+  const at = Date.parse(fastPower.taken_at);
+  const r = parseFast(fastPower, at + 2000);
+  assert.deepStrictEqual([r.batteryKw.value, r.batteryKw.ageSec], [1.681, 2]);
+  assert.strictEqual(r.charger, "Bulk");
+  assert.deepStrictEqual(r.inverters.map((i) => [i.key, i.powerKw.value]), [["right", 1.2005], ["left", 0.9]]);
+  assert.strictEqual(r.pvKw.value, 2.1005);
+  assert.ok(Math.abs(r.pvKw.ageSec - (at + 2000 - Date.parse(fastPower.fronius[1].taken_at)) / 1000) < 1e-6, "PV is aged by the oldest inverter");
+});
+
+t("combine prefers fresh fast power figures over a full read up to minutes old", () => {
+  const now = Date.parse(fastPower.taken_at) + 1000;
+  const full = clone();   // live block and inverters ~29 minutes older than the fast window
+  const r = combine(full, fastPower, now);
+  assert.strictEqual(r.batteryKw.value, 1.681);
+  assert.strictEqual(r.pvKw.value, 2.1005);
+  assert.strictEqual(r.charger, "Bulk");
+  assert.strictEqual(r.inverters.find((i) => i.key === "right").powerKw.value, 1.2005);
+  // What only the full document has stays from it.
+  assert.strictEqual(r.inverters[0].energyKwh.value, full.fronius[0].energy.total_wh / 1000);
+  assert.strictEqual(r.inverters[0].name, full.fronius[0].custom_name);
+  assert.strictEqual(r.energy.loadKwh.value, full.sp_pro.today.ac_load_kwh);
+});
+
+t("a stale fast window falls back to the full document's power figures", () => {
+  const full = clone();
+  const now = Date.parse(full.sp_pro.live_read_at) + 5000;
+  const old = { ...fastPower, taken_at: "2026-11-09T18:00:00+11:00",
+                fronius: fastPower.fronius.map((i) => ({ ...i, taken_at: "2026-11-09T18:00:00+11:00" })) };
+  const r = combine(full, old, now);
+  assert.strictEqual(r.batteryKw.value, full.sp_pro.battery.kilowatts);
+  assert.strictEqual(r.pvKw.value, 0);
+  assert.strictEqual(r.charger, full.sp_pro.charger);
+  assert.strictEqual(r.inverters[0].powerKw.value, 0);
+});
+
+t("an older bridge's /fast (no power fields) leaves battery and PV to the full read", () => {
+  const full = clone();
+  const now = Date.parse(fastFixture.taken_at) + 1000;
+  const r = combine(full, fastFixture, now);
+  assert.strictEqual(r.soc.value, fastFixture.battery_soc_percent);
+  assert.strictEqual(r.batteryKw.value, full.sp_pro.battery.kilowatts);
+  assert.strictEqual(r.pvKw.value, 0);
+  assert.strictEqual(r.inverters.length, 2);
+});
+
+t("one inverter unhealthy on the fast path: no fast PV total, that inverter from the full read", () => {
+  const d = { ...fastPower, fronius: [{ ...fastPower.fronius[0], healthy: false, power_watts: null }, fastPower.fronius[1]] };
+  const now = Date.parse(fastPower.taken_at) + 1000;
+  const r = combine(clone(), d, now);
+  assert.strictEqual(r.pvKw.value, 0, "full document's total, not a partial fast sum");
+  assert.strictEqual(r.inverters.find((i) => i.key === "right").powerKw.value, 0);
+  assert.strictEqual(r.inverters.find((i) => i.key === "left").powerKw.value, 0.9);
 });
 
 t("poller reads /fast and stops asking a bridge that has none", async () => {

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.35.0
+- **Power figures on the fast poll.** With splink 0.2.0 or newer, the bridge's `/fast`
+  window (every 3 s) now feeds battery power, charger state and each Fronius
+  inverter's AC power (and so PV) as well as SoC and load. Dispatch decisions and the
+  MQTT power entities (`battery_power`, `solar_*_power`, `pv_power`) now follow a
+  change within a few seconds, instead of up to two minutes for battery power (the
+  bridge re-reads the full SP PRO block every 120 s) or 15 s for PV. Each reading
+  still comes from whichever of fast and full is newer, so a stale fast window falls
+  back to the full document. Energy counters stay on the full read. An older bridge
+  without the new fields works as before.
+
 ## 0.34.2
 - Climate-zone entities no longer get fixed ids. Home Assistant composes them from the
   zone's area and name (HA 2026.11 naming), e.g. `sensor.office_peter_climate_zone_target`,

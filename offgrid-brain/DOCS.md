@@ -137,17 +137,20 @@ splink:
   urls:
     - http://192.168.1.50:8080/        # the bridge on the LAN: works through an internet outage
     - https://solar.example.com/       # a tunnel to it: works from off site
-  poll_seconds: 15                     # full document: PV and everything else
-  fast_seconds: 3                      # /fast window: SoC and load, for shedding
+  poll_seconds: 15                     # full document: energy counters and everything else
+  fast_seconds: 3                      # /fast window: every power figure, for shedding
 ```
 
 The bridge is a **connection**: the battery and any inverter whose integration is
 the bridge read through it. Each URL is the bridge's base address: the brain reads the full document from it
-and the bridge's **fast window** from `<url>fast`. The fast window carries SoC and
-AC load re-read every few seconds, which is what shedding needs; the full document
-supplies PV and refreshes its SP PRO section only about every two minutes. Each
-reading comes from whichever is newer. A bridge without `/fast` is detected and
-skipped.
+and the bridge's **fast window** from `<url>fast`. The fast window carries every power
+figure the dispatcher reacts to, re-read every few seconds: SoC, AC load, battery
+power, charger state, and each Fronius inverter's AC power (so PV too). The full
+document supplies the energy counters, inverter identity and DC volts, and refreshes
+its SP PRO section only about every two minutes. Each reading comes from whichever is
+newer, so a stale or failing fast window falls back to the full document. A bridge
+older than splink 0.2.0 has only SoC and load on `/fast`; battery power and PV then
+come from the full document. A bridge without `/fast` is detected and skipped.
 
 URLs are tried in order and the first that answers wins. Freshness comes from
 when the bridge last **read the hardware** (`live_read_at`), not from when the

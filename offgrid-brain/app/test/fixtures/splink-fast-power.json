@@ -1,0 +1,18 @@
+{
+  "taken_at": "2026-11-09T20:19:18.7489516+11:00",
+  "ac_load_kilowatts": 0.076,
+  "inverter_kilowatts": -0.075,
+  "battery_soc_percent": 99.824,
+  "battery_amps": 30.5,
+  "battery_volts": 55.1,
+  "battery_kilowatts": 1.681,
+  "dc_amps": 1.95,
+  "charger": "Bulk",
+  "inverter_mode": "On",
+  "ac_source_status": "AC Source Not Present",
+  "fronius": [
+    { "name": "right", "healthy": true, "error": null, "taken_at": "2026-11-09T20:19:17.9+11:00", "power_watts": 1200.5 },
+    { "name": "left", "healthy": true, "error": null, "taken_at": "2026-11-09T20:19:17.8+11:00", "power_watts": 900 }
+  ],
+  "solar_total_watts": 2100.5
+}
