@@ -119,6 +119,24 @@ function parseFast(doc, now = Date.now()) {
 
 const fresher = (a, b) => (a.ageSec <= b.ageSec ? a : b);
 
+/** When the newest reading in a /fast document was taken (epoch ms): the SP PRO's
+    taken_at or any inverter's, whichever is later. NaN for no usable time. */
+function fastTakenAt(doc) {
+  if (!doc) return NaN;
+  const ts = [doc.taken_at, ...(Array.isArray(doc.fronius) ? doc.fronius.map((i) => i && i.taken_at) : [])]
+    .map((x) => Date.parse(x)).filter(Number.isFinite);
+  return ts.length ? Math.max(...ts) : NaN;
+}
+
+/** When the full document's newest reading was taken: the SP PRO's live read or any
+    inverter's. NaN for none. */
+function fullTakenAt(doc) {
+  if (!doc) return NaN;
+  const ts = [doc.sp_pro && doc.sp_pro.live_read_at, ...(Array.isArray(doc.fronius) ? doc.fronius.map((i) => i && i.taken_at) : [])]
+    .map((x) => Date.parse(x)).filter(Number.isFinite);
+  return ts.length ? Math.max(...ts) : NaN;
+}
+
 /** Full document and fast window combined: each reading from whichever is newer.
     Energy counters, identity, DC volts and the charge limit only come from the full
     document; per-inverter power is taken from the fast window when it is newer. */
@@ -142,8 +160,17 @@ function combine(doc, fastDoc, now = Date.now()) {
   };
 }
 
+/** A reading time newer than the last seen, or (the bridge's clock set back) one
+    far older, which starts the comparison again. */
+const CLOCK_BACK_MS = 10 * 60 * 1000;
+const advanced = (at, last) => Number.isFinite(at) && (at > last || at < last - CLOCK_BACK_MS);
+
 class SplinkPoller {
-  constructor({ urls, pollSeconds, fastSeconds, timeoutMs }) {
+  /** onFresh({ kind: "fast"|"full", takenAt, arrivedAt }) is called whenever a poll
+      brings a NEWER reading than the last (its timestamp advanced), so the brain can
+      decide on it straight away. The full document only counts while the fast window
+      isn't in use (off, unsupported, or failing): otherwise it adds nothing faster. */
+  constructor({ urls, pollSeconds, fastSeconds, timeoutMs, onFresh }) {
     this.urls = (urls || []).filter(Boolean);
     this.pollSeconds = pollSeconds || 15;           // full document: energy totals, identity, fallback for everything
     this.fastSeconds = fastSeconds == null ? 3 : fastSeconds;   // /fast: every power figure; 0 = off
@@ -154,6 +181,18 @@ class SplinkPoller {
     this.source = null;   // which url answered last
     this.failing = { full: false, fast: false };
     this.timers = [];
+    this.onFresh = onFresh || null;
+    this.fastAt = -Infinity;   // newest reading time seen on /fast (epoch ms)
+    this.fullAt = -Infinity;   // newest reading time seen on the full document
+  }
+
+  /** The fast window is what drives decisions while it's on, supported and answering. */
+  get fastActive() { return !!this.fastSeconds && this.fastSupported && !this.failing.fast; }
+
+  _fresh(kind, takenAt) {
+    if (!this.onFresh) return;
+    try { this.onFresh({ kind, takenAt, arrivedAt: Date.now() }); }
+    catch (e) { log.warn("splink: fresh-reading handler failed", e.message); }
   }
 
   async fetchJson(url, isValid, what) {
@@ -196,13 +235,23 @@ class SplinkPoller {
     if (this.source !== r.url) log.info(`splink: reading from ${r.url}`);
     this.source = r.url;
     this.doc = r.doc;
+    const at = fullTakenAt(r.doc);
+    if (advanced(at, this.fullAt)) {
+      this.fullAt = at;
+      if (!this.fastActive) this._fresh("full", at);
+    }
     return true;
   }
 
   async pollFast() {
     if (!this.fastSupported) return false;
     const r = await this.firstAnswer("fast", "fast", (d) => d && d.taken_at && "battery_soc_percent" in d);
-    if (r.doc) { this.fastDoc = r.doc; return true; }
+    if (r.doc) {
+      this.fastDoc = r.doc;
+      const at = fastTakenAt(r.doc);
+      if (advanced(at, this.fastAt)) { this.fastAt = at; this._fresh("fast", at); }
+      return true;
+    }
     if (r.notFound) {
       this.fastSupported = false;
       log.info("splink: bridge has no /fast window; using the full document only");
@@ -229,4 +278,4 @@ class SplinkPoller {
   stop() { for (const t of this.timers) clearInterval(t); this.timers = []; }
 }
 
-module.exports = { SplinkPoller, parseBridge, parseFast, combine };
+module.exports = { SplinkPoller, parseBridge, parseFast, combine, fastTakenAt, fullTakenAt };

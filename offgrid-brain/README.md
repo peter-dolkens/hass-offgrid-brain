@@ -684,9 +684,19 @@ condition like `storm ? 0 : 1` on their entries.
 
 ## Safety
 
-- **Tick rate:** the list is walked every `tick_seconds` (default 5 s), so a load
-  spike is acted on within seconds. The log gets an info line only when what runs
-  changes, plus a heartbeat every 5 minutes; every tick is logged at `debug`.
+- **Deciding on fresh data:** the list is walked as soon as the bridge's fast window
+  brings a newer reading (its timestamp advances), typically within milliseconds of
+  the read arriving, so a load spike is acted on within the fast poll (3 s) plus the
+  bridge's own read. Evaluations never overlap: a reading that arrives mid-walk is
+  decided on right after it. Every `tick_seconds` (default 5 s) the MQTT / Home
+  Assistant state is published; it's published at once when what the brain decided
+  changes (a load shed or restored, safe mode). When no newer reading has arrived for
+  a whole tick (the bridge down, or its fast window off) the tick walks the list
+  itself, so stale readings still age into safe mode. Integrations (daily load,
+  energy counters, the charge-rung dwell) run on the wall clock, not per walk. The
+  log gets an info line only when what runs changes, plus a heartbeat every 5
+  minutes, and every 5 minutes a line of how many walks ran and how quickly fresh
+  readings were decided on; every walk is logged at `debug`.
 - **`dry_run`** (default **on**): decide and log, actuate nothing.
 - **Safe mode:** if no fresh battery SoC is available (older than 300 s, or no
   source answers), the brain substitutes the reserve percentage rather than

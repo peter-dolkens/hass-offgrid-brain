@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.36.0
+- **Decides on fresh data.** The dispatch list is now walked as soon as the splink
+  bridge's `/fast` window brings a newer reading (its timestamp advances), instead of
+  on the next 5 s tick. With the 3 s poll and the 5 s tick out of step, about 40% of
+  fast readings were never used and a change waited ~4 s on average (~8.5 s at worst)
+  to be seen; now every reading is decided on, typically within a few milliseconds of
+  arriving. Evaluations are serialised: one arriving mid-walk runs right after it.
+- MQTT / Home Assistant state is still published every `tick_seconds`, so the
+  recorder's load doesn't grow, but at once when what the brain decided changes
+  (a load shed or restored, safe mode, a deficit, the floor).
+- With the bridge down (or no `/fast`) the fixed tick evaluates as before, so stale
+  readings still age into safe mode. Without a fast window, a newer full document
+  drives evaluations instead.
+- The daily-load integration behind `autonomy` now uses the real time between
+  evaluations (capped at 60 s), not a fixed 5 s per evaluation, so it can't
+  over-count when evaluations run faster. The energy meters, charge-rung dwell, device
+  min-dwell and irradiance guard were already wall-clock.
+- Every 5 minutes the log reports the evaluations run, and how quickly fresh readings
+  were decided on; `/api/state` carries the last evaluation's timing.
+
 ## 0.35.0
 - **Power figures on the fast poll.** With splink 0.2.0 or newer, the bridge's `/fast`
   window (every 3 s) now feeds battery power, charger state and each Fronius

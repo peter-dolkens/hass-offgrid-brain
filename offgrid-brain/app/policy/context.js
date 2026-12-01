@@ -14,6 +14,8 @@ function dayOfYear(d) {
   return Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 86400000);
 }
 
+const MAX_GAP_SEC = 60;   // as policy/meter.js: a longer gap counts only this much
+
 /* Rolling record of realised daily load, used for the `autonomy` denominator.
    Persisted to /data so a restart does not reset the brain's memory of demand. */
 class LoadHistory {
@@ -22,6 +24,7 @@ class LoadHistory {
     this.seedKwh = seedKwh;
     this.days = [];        // [{date, kwh}]
     this.current = null;   // {date, kwh}
+    this.lastAt = null;    // when integrate() last ran (not persisted)
   }
   static fromJSON(o, windowDays, seedKwh) {
     const h = new LoadHistory(windowDays, seedKwh);
@@ -41,6 +44,16 @@ class LoadHistory {
       this.current = { date, kwh: 0 };
     }
     if (Number.isFinite(loadKw)) this.current.kwh += (loadKw * dtSeconds) / 3600;
+  }
+  /** Accumulate kWh for the time since the last call (wall clock, not a fixed
+      tick): the brain evaluates whenever a fresh reading arrives, so the interval
+      varies. A gap longer than maxGapSec (a restart, a stall) counts only
+      maxGapSec rather than guessing; the first call counts nothing. */
+  integrate(nowMs, date, loadKw, maxGapSec = MAX_GAP_SEC) {
+    const prev = this.lastAt;
+    this.lastAt = nowMs;
+    const dt = prev == null ? 0 : Math.min(maxGapSec, Math.max(0, (nowMs - prev) / 1000));
+    this.add(date, loadKw, dt);
   }
   /** Trailing mean of COMPLETE days; seed until we have one. */
   expectedDailyKwh() {

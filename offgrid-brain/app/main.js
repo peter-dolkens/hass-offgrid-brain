@@ -1,6 +1,10 @@
 /* Off-Grid Brain — entry point.
 
-   Each tick: read sources -> build context -> walk the dispatch list -> actuate.
+   Each evaluation: read sources -> build context -> walk the dispatch list -> actuate.
+   An evaluation runs as soon as the splink bridge brings a newer reading (its fast
+   window's timestamp advancing), and on the fixed tick when none has (scheduler.js).
+   MQTT / Home Assistant state is published on the fixed tick, and at once when what
+   the brain decided changes.
 
    SAFE MODE is the important part. Battery SoC is the input every charge rung and
    the whole autonomy signal depend on. If it is missing or stale we must NOT guess
@@ -38,6 +42,7 @@ const Dwell = require("./policy/dwell.js");
 const { IrradianceGuard } = require("./policy/irrguard.js");
 const { startServer, savePolicy } = require("./web/server.js");
 const { ClimateBrain } = require("./climate/index.js");
+const { Evaluator } = require("./scheduler.js");
 const VERSION = require("./package.json").version;
 
 const STATE_PATH = "/data/brain-state.json";
@@ -192,6 +197,8 @@ async function main() {
       actuator.dryRun = next.dry_run;
       if (prev) log.warn(`control mode changed from the web panel: ${next.dry_run ? "DRY RUN" : "LIVE CONTROL"}`);
     }
+    // tick_hours is the horizon the charge-rung headroom cap is spread over: a fixed
+    // span of wall-clock time (the nominal tick), not the time since the last evaluation.
     limits = { ...calibrated(next.battery), tick_hours: next.tick_seconds / 3600 };
     if (prev && changed("autonomy")) {
       history = LoadHistory.fromJSON(history.toJSON(), next.autonomy.window_days, next.autonomy.seed_load_kwh);
@@ -200,6 +207,8 @@ async function main() {
       if (splink) splink.stop();
       splink = new SplinkPoller({
         urls: next.splink.urls, pollSeconds: next.splink.poll_seconds, fastSeconds: next.splink.fast_seconds,
+        // A newer reading is decided on straight away, not on the next tick.
+        onFresh: (f) => evaluator.request(`fresh-${f.kind}`, { meta: f }),
       });
       if (next.splink.enabled) splink.start();
     }
@@ -214,8 +223,9 @@ async function main() {
       if (prev) climate.seed().catch((e) => log.warn("climate: history seed failed", e.message));
     }
     if (changed("tick_seconds")) {
+      evaluator.intervalMs = next.tick_seconds * 1000;
       if (timer) clearInterval(timer);
-      timer = setInterval(runTick, next.tick_seconds * 1000);
+      timer = setInterval(() => evaluator.timer(), next.tick_seconds * 1000);
     }
     trackEntities();
   }
@@ -292,7 +302,7 @@ async function main() {
       try { walk = climate.expand(p); } catch (e) { log.warn("climate: preview without climate", e.message); }
       return summarise(decide(walk, lastCtx, limits, lastRunning, socHistory));
     },
-    apply: (p) => { applyPolicy(p); runTick(); },   // show the new policy's decisions straight away
+    apply: (p) => { applyPolicy(p); runTick("policy"); },   // show the new policy's decisions straight away
     settingsPath: Settings.SETTINGS_PATH,
     getSettings: () => settings,
     // Problems normalising would hide are checked on the settings as submitted.
@@ -302,7 +312,7 @@ async function main() {
       Settings.save(next);
       applySettings(next, settings);
       log.info("settings updated from the web UI (previous kept as settings.json.bak)");
-      runTick();
+      runTick("settings");
     },
     listEntities: () => ha.listEntities(),
     resetClimate: (b) => resetClimate({ zone: b.zone || null, parts: b.parts || "all",
@@ -327,17 +337,56 @@ async function main() {
     if (m) resetClimate({ zone: m[1], parts: "all" }, `Home Assistant (${m[1]})`);
   };
 
-  // ---- tick ----------------------------------------------------------------
-  let ticking = false;
+  // ---- evaluation ------------------------------------------------------------
   let lastSignature = null, lastInfoAt = 0;
   const HEARTBEAT_MS = 5 * 60 * 1000;
-  function runTick() {
-    if (ticking) return;
-    ticking = true;
-    tick().catch((e) => log.error("tick failed", e.stack || e.message)).finally(() => { ticking = false; });
+  /** Evaluate now and publish the result (the web panel's edits, start-up). */
+  function runTick(reason = "now") { evaluator.request(reason, { publish: true }); }
+
+  // How quickly fresh readings are decided on, summarised in the log every 5 min.
+  const fastStats = { n: 0, decideMs: 0, decideMax: 0, ageMs: 0, ageMax: 0, evalMs: 0, evals: 0, timer: 0, since: Date.now() };
+  let lastEval = null;   // the last evaluation's timing, for /api/state
+  function noteEvaluation(job, startedMs, decidedMs) {
+    fastStats.evals++;
+    fastStats.evalMs += Date.now() - startedMs;
+    if (job.reason === "tick") fastStats.timer++;
+    lastEval = { reason: job.reason, at: new Date(decidedMs).toISOString(), evalMs: Date.now() - startedMs };
+    const m = job.meta;
+    if (m && Number.isFinite(m.arrivedAt)) {
+      // arrival -> decision: the brain's own delay. reading age: from when the bridge
+      // read the hardware (two clocks, so approximate).
+      const decide = decidedMs - m.arrivedAt, age = Number.isFinite(m.takenAt) ? decidedMs - m.takenAt : NaN;
+      fastStats.n++;
+      fastStats.decideMs += decide; fastStats.decideMax = Math.max(fastStats.decideMax, decide);
+      if (Number.isFinite(age)) { fastStats.ageMs += age; fastStats.ageMax = Math.max(fastStats.ageMax, age); }
+      Object.assign(lastEval, { arrivalToDecisionMs: decide, readingAgeMs: age, takenAt: new Date(m.takenAt).toISOString() });
+    }
+    if (Date.now() - fastStats.since >= HEARTBEAT_MS) {
+      const mins = (Date.now() - fastStats.since) / 60000, n = fastStats.n;
+      log.info(`evaluations: ${fastStats.evals} in ${mins.toFixed(1)} min (${n} on fresh readings, ${fastStats.timer} on the fallback tick), ` +
+        `${(fastStats.evalMs / Math.max(1, fastStats.evals)).toFixed(0)} ms each` +
+        (n ? `; fresh reading -> decision mean ${(fastStats.decideMs / n).toFixed(0)} ms (max ${fastStats.decideMax.toFixed(0)}),` +
+             ` reading age at decision mean ${(fastStats.ageMs / n / 1000).toFixed(2)} s (max ${(fastStats.ageMax / 1000).toFixed(2)})` : ""));
+      Object.assign(fastStats, { n: 0, decideMs: 0, decideMax: 0, ageMs: 0, ageMax: 0, evalMs: 0, evals: 0, timer: 0, since: Date.now() });
+    }
   }
 
-  async function tick() {
+  /** Publish one evaluation's record to MQTT / Home Assistant, and persist state. */
+  function publish(rec) {
+    mqttSink.publishTick(rec.tick);
+    mqttSink.publishClimate(rec.climate);
+    saveState({ history: history.toJSON(), solar: estimator.toJSON(), meter: meter.toJSON(), available: availMeter.toJSON(), hourlog: hourLog.toJSON(), irrguard: irrGuard.toJSON(), mqttZones: mqttSink.zonesJSON(), updated: rec.time });
+  }
+
+  const evaluator = new Evaluator({
+    evaluate: (job) => tick(job),
+    publish,
+    intervalMs: settings.tick_seconds * 1000,
+    onError: (e) => log.error("evaluation failed", e.stack || e.message),
+  });
+
+  async function tick(job = { reason: "now" }) {
+    const startedMs = Date.now();
     const now = new Date();
     const { sources } = settings;
     const battery = calibrated(settings.battery);
@@ -390,7 +439,8 @@ async function main() {
     }
 
     const loadKw = Number.isFinite(loadEnt.value) && loadEnt.ageSec < STALE_SEC ? loadEnt.value : NaN;
-    history.add(now.toISOString().slice(0, 10), loadKw, tickSec);
+    // Over the time since the last evaluation, which varies now (not a fixed tick).
+    history.integrate(now.getTime(), now.toISOString().slice(0, 10), loadKw);
 
     // Energy counters for the Energy dashboard. Through the bridge, the SP PRO's daily
     // counters are turned into lifetime ones (its reset corrected); the first time
@@ -514,6 +564,7 @@ async function main() {
     lastWalked = walked;
     const hist = socUsable ? socHistory : [];
     const result = decide(walked, ctx, limits, lastRunning, hist);
+    const decidedMs = Date.now();
     // Advisory zones (no outputs) are walked in a shadow list: what they would get,
     // without taking budget from real loads.
     try { if (!climate.failed) climate.resolve(result, () => decide(climate.expand(policy, undefined, { advisory: true }), ctx, limits, lastRunning, hist)); }
@@ -530,6 +581,8 @@ async function main() {
       `run=[${result.decisions.filter((d) => d.run).map((d) => d.id).join(",")}] ` +
       `shed=[${result.shed.map((d) => d.id).join(",")}]`;
     const signature = `${safeMode}|${dryRun}|${result.decisions.map((d) => `${d.id}:${d.run}`).join(",")}`;
+    // What the brain decided, as far as Home Assistant shows it: a change is published at once.
+    const pubSignature = `${signature}|shed=${result.shed.map((d) => d.id).join(",")}|deficit=${result.deficitKw > 0}|floor=${result.floorPct}`;
     if (signature !== lastSignature || now - lastInfoAt >= HEARTBEAT_MS) {
       log.info(line);
       lastSignature = signature;
@@ -569,6 +622,7 @@ async function main() {
       result: summarise(result),
       devices: walked.devices.map((d) => ({ id: d.id, name: d.name, switch: d.switch || null, important: d.important !== false, climate: d.climate || null })),
       climate: (() => { try { return climate.snapshot(); } catch (e) { log.error("climate snapshot failed", e.message); return { enabled: false, zones: [] }; } })(),
+      evaluation: lastEval,
     };
 
     lastTick = {
@@ -599,13 +653,18 @@ async function main() {
       try { climate.setOutlook(projectFuture(now.getTime()).future, now.getTime()); } catch (e) { log.warn("climate outlook unavailable", e.message); }
     }
     if (now - climateSavedAt >= TIMELINE_SAVE_MS) { saveClimate(climate); climateSavedAt = now.getTime(); }
-    mqttSink.publishTick({ ctx, result, safeMode, dryRun, inputs: snapshot.inputs, solar });
-    mqttSink.publishClimate(snapshot.climate);
-    saveState({ history: history.toJSON(), solar: estimator.toJSON(), meter: meter.toJSON(), available: availMeter.toJSON(), hourlog: hourLog.toJSON(), irrguard: irrGuard.toJSON(), mqttZones: mqttSink.zonesJSON(), updated: now.toISOString() });
+    noteEvaluation(job, startedMs, decidedMs);
+    snapshot.evaluation = lastEval;
+    // Published by the scheduler: on the fixed tick, or now if pubSignature changed.
+    return {
+      signature: pubSignature, time: now.toISOString(),
+      tick: { ctx, result, safeMode, dryRun, inputs: snapshot.inputs, solar },
+      climate: snapshot.climate,
+    };
   }
 
   applySettings(settings);
-  setTimeout(runTick, 3000);
+  setTimeout(() => runTick("start"), 3000);
 
   process.on("SIGTERM", () => {
     log.info("shutting down");
