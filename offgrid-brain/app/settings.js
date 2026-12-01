@@ -49,7 +49,9 @@ const DEFAULTS = Object.freeze({
              storm_warnings: "", storm_forecast: "", lightning_distance: "", lightning_counter: "" },
   // Lightning within near_km in the last window_min minutes counts as a storm on the house.
   storm: { near_km: 30, window_min: 30 },
-  splink: { enabled: false, urls: [], poll_seconds: 15, fast_seconds: 3 },
+  // alert_seconds: no fresh SP PRO reading for longer than this turns the "Bridge"
+  // problem sensor on; alert_notify also raises a Home Assistant notification.
+  splink: { enabled: false, urls: [], poll_seconds: 15, fast_seconds: 3, alert_seconds: 120, alert_notify: true },
   ecowitt: { enabled: false, urls: [], poll_seconds: 10 },
   // One entry per AC-coupled solar inverter, each read through its own
   // integration (see INVERTER_SOURCES). kwp null = what the source reports.
@@ -204,6 +206,8 @@ function check(s) {
   if (sp.enabled && !(sp.urls || []).length) p.push("splink is enabled but has no URLs");
   if (!num(sp.poll_seconds, 5, 300)) p.push("splink poll must be 5-300 s");
   if (!num(sp.fast_seconds, 0, 60)) p.push("splink fast window must be 0-60 s");
+  if (!num(sp.alert_seconds, 10, 3600)) p.push("splink alert threshold must be 10-3600 s");
+  if (typeof sp.alert_notify !== "boolean") p.push("splink alert notification must be true or false");
   const ec = s.ecowitt || {};
   urls("ecowitt", ec.urls);
   if (ec.enabled && !(ec.urls || []).length) p.push("ecowitt is enabled but has no URLs");

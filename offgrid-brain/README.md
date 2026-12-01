@@ -139,6 +139,8 @@ splink:
     - https://solar.example.com/       # a tunnel to it: works from off site
   poll_seconds: 15                     # full document: energy counters and everything else
   fast_seconds: 3                      # /fast window: every power figure, for shedding
+  alert_seconds: 120                   # no fresh SP PRO reading for this long: the Bridge alert
+  alert_notify: true                   # ...also raises a Home Assistant notification
 ```
 
 The bridge is a **connection**: the battery and any inverter whose integration is
@@ -157,6 +159,37 @@ when the bridge last **read the hardware** (`live_read_at`), not from when the
 document was fetched. A bridge whose serial link has wedged keeps serving its last
 reading, and that reading ages into safe mode instead of looking current. PV is
 used only when every inverter reported, so a partial sum never under-reads solar.
+
+#### Bridge alert
+
+Safe mode protects the battery when readings go stale; the **Bridge** alert tells
+you. `binary_sensor.offgrid_brain_bridge` (a *problem* sensor on the Off-Grid Brain
+device, over MQTT) turns on when no fresh SP PRO reading has arrived for more than
+`alert_seconds` (default 120 s; Settings → SP PRO bridge → *Alert after*). A fresh
+reading is the SP PRO's own reading time advancing on the bridge (the fast window's
+`taken_at`, or the full document's `live_read_at`); inverter readings alone don't
+count. Until the first one, the time runs from when polling started. If you turn the
+fast window off, keep the threshold above the full read's ~120 s SP PRO refresh.
+
+Its attributes say what kind of outage it is:
+
+| Attribute | |
+|---|---|
+| `status` | `ok`; `degraded` (the bridge answers but brings no fresh SP PRO reading: a wedged serial link, a held lock, the SP PRO itself); `down` (no URL answers); `disabled` |
+| `last_fresh_reading`, `age_seconds`, `threshold_seconds`, `problem_since` | when the last fresh reading arrived, and how long ago |
+| `last_error`, `last_error_at` | the last failed read, with the bridge's own reason when it gives one (e.g. `HTTP 503: fast read failed`) |
+| `health`, `health_http`, `health_checked_at` | the bridge's `GET /health`, as it answers (any shape: older bridges send `status`, `sp_pro`, `sp_pro_connected`; splink 0.3.1+ adds instant diagnostics). Read every 30 s during an outage, every 5 min otherwise |
+| `bridge_url` | the URL that answered last |
+
+With `alert_notify` (*Notify*, on by default) the brain also raises a **persistent
+notification** in Home Assistant when an outage starts, through its own Home
+Assistant connection: one per outage, however long it lasts. When fresh readings
+return, the same notification is replaced by a short note saying when, and how long
+they were missing; dismiss it when you've read it. The check runs on the fixed tick,
+apart from the evaluations, so it works with the bridge completely down. For a phone
+push instead, turn *Notify* off and use the sensor in an automation, e.g. a state
+trigger on `binary_sensor.offgrid_brain_bridge` to `on` sending
+`notify.mobile_app_<phone>`.
 
 ### Available solar (curtailment)
 
@@ -340,7 +373,7 @@ Energy dashboard's solar slot; use a statistics graph (period: day, type: change
 Publishes the brain's state as an **Off-Grid Brain** device via MQTT discovery:
 battery SoC (the real reading, even in safe mode), load, solar, battery, charging
 and deficit power, autonomy, the deepest floor, the number and list of loads shed,
-and `safe_mode` / `dry_run` binary sensors. The numeric sensors keep long-term
+and `safe_mode` / `dry_run` / `bridge` binary sensors. The numeric sensors keep long-term
 statistics.
 
 With `splink` it also publishes the counters the **Energy dashboard** needs:

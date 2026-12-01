@@ -1265,6 +1265,8 @@ const FIELDS = [
   ["SP PRO bridge (splink)", "splink.urls", "list", "URLs", "One per line, tried in order: LAN first, tunnel second."],
   ["SP PRO bridge (splink)", "splink.poll_seconds", "int", "Full read (s)", "PV and energy counters."],
   ["SP PRO bridge (splink)", "splink.fast_seconds", "int", "Fast window (s)", "SoC and load for shedding; 0 turns it off."],
+  ["SP PRO bridge (splink)", "splink.alert_seconds", "int", "Alert after (s)", "No fresh SP PRO reading for this long turns the Bridge problem sensor on. Keep it above the full read's refresh (~120 s) if the fast window is off."],
+  ["SP PRO bridge (splink)", "splink.alert_notify", "bool", "Notify", "Also raise a Home Assistant notification, once per outage (replaced by a short note when readings return)."],
   ["Irradiance (Ecowitt gateway)", "ecowitt.enabled", "bool", "Enabled"],
   ["Irradiance (Ecowitt gateway)", "ecowitt.urls", "list", "URLs", "One per line, e.g. Ethernet then Wi-Fi."],
   ["Irradiance (Ecowitt gateway)", "ecowitt.poll_seconds", "int", "Poll (s)"],

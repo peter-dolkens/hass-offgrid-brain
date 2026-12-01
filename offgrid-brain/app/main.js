@@ -26,6 +26,7 @@ const { HAClient } = require("./sources/ha.js");
 const { InverterSet } = require("./sources/inverters.js");
 const { readBattery, batteryEntities } = require("./sources/battery.js");
 const { SplinkPoller } = require("./sources/splink.js");
+const { BridgeWatch, haNotifier } = require("./sources/bridgewatch.js");
 const { SolarForecast, CompareForecast, withRange } = require("./sources/forecast.js");
 const { StormWatch } = require("./sources/storm.js");
 const { EcowittPoller } = require("./sources/ecowitt.js");
@@ -175,6 +176,21 @@ async function main() {
   let splink = null, ecowitt = null, timer = null;
   const inverters = new InverterSet({ ha });   // each solar inverter, read through its own integration
   let limits = null;
+  // The bridge alert: a problem sensor and a notification when fresh data stops.
+  const bridgeWatch = new BridgeWatch({ notifier: haNotifier(ha) });
+  let bridgeState = null, bridgeBusy = false;
+  /** Runs on the fixed timer, apart from the evaluations, so it still works with the
+      bridge completely down (when nothing else drives the brain but that timer). */
+  async function watchBridge() {
+    if (bridgeBusy) return;
+    bridgeBusy = true;
+    try {
+      bridgeState = await bridgeWatch.check(settings.splink.enabled ? splink : null);
+      mqttSink.publishBridge(bridgeState, BridgeWatch.attributes(bridgeState));
+      if (snapshot) snapshot.bridge = bridgeState;
+    } catch (e) { log.warn("bridge alert check failed", e.stack || e.message); }
+    finally { bridgeBusy = false; }
+  }
 
   function trackEntities() {
     ha.track(Object.entries(settings.sources).filter(([k, v]) => v && k !== "compare_forecast" && k !== "storm_forecast").map(([, v]) => v));
@@ -203,7 +219,10 @@ async function main() {
     if (prev && changed("autonomy")) {
       history = LoadHistory.fromJSON(history.toJSON(), next.autonomy.window_days, next.autonomy.seed_load_kwh);
     }
-    if (changed("splink")) {
+    bridgeWatch.configure({ thresholdSec: next.splink.alert_seconds, notify: next.splink.alert_notify });
+    // The alert's own settings don't need the poller rebuilt.
+    const pollerOf = (s) => s && s.splink && { ...s.splink, alert_seconds: 0, alert_notify: false };
+    if (!prev || !same(pollerOf(prev), pollerOf(next))) {
       if (splink) splink.stop();
       splink = new SplinkPoller({
         urls: next.splink.urls, pollSeconds: next.splink.poll_seconds, fastSeconds: next.splink.fast_seconds,
@@ -225,7 +244,7 @@ async function main() {
     if (changed("tick_seconds")) {
       evaluator.intervalMs = next.tick_seconds * 1000;
       if (timer) clearInterval(timer);
-      timer = setInterval(() => evaluator.timer(), next.tick_seconds * 1000);
+      timer = setInterval(() => { evaluator.timer(); watchBridge(); }, next.tick_seconds * 1000);
     }
     trackEntities();
   }
@@ -623,6 +642,7 @@ async function main() {
       devices: walked.devices.map((d) => ({ id: d.id, name: d.name, switch: d.switch || null, important: d.important !== false, climate: d.climate || null })),
       climate: (() => { try { return climate.snapshot(); } catch (e) { log.error("climate snapshot failed", e.message); return { enabled: false, zones: [] }; } })(),
       evaluation: lastEval,
+      bridge: bridgeState,
     };
 
     lastTick = {

@@ -90,6 +90,7 @@ class MqttSink {
     this.client.on("connect", () => {
       log.info("MQTT connected");
       this.announced.clear();   // re-announce after a reconnect (the broker may have restarted)
+      this.bridgeAttrSig = null;
       this.client.publish(STATUS, "online", { retain: true });
       this.client.subscribe(`${CMD}#`);
       for (const id of RETIRED) {
@@ -251,6 +252,24 @@ class MqttSink {
     for (const a of solar.arrays || []) {
       this.publish("sensor", `solar_${a.key}_available_power`, num(a.availableKw * 1000, 0),
         { name: `${a.name} available`, ...power, icon: "mdi:solar-power-variant-outline" });
+    }
+  }
+
+  /** The bridge alert (sources/bridgewatch.js): "Bridge" problem sensor, on when no
+      fresh SP PRO reading has arrived for the threshold. The state goes out every
+      call; the attributes when something other than the age changes, or once a
+      minute, so a steady age counter doesn't write a recorder row every tick. */
+  publishBridge(state, attributes, now = Date.now()) {
+    if (!this.enabled || !this.client || !this.client.connected || !state) return;
+    const attrTopic = "offgrid_brain/bridge/attributes";
+    this.publish("binary_sensor", "bridge", state.problem ? "ON" : "OFF",
+      { name: "Bridge", device_class: "problem", json_attributes_topic: attrTopic });
+    const { age_seconds: _age, health_checked_at: _hc, ...steady } = attributes;
+    const sig = JSON.stringify(steady);
+    if (sig !== this.bridgeAttrSig || now - (this.bridgeAttrAt || 0) >= 60000) {
+      this.client.publish(attrTopic, JSON.stringify(attributes), { retain: true });
+      this.bridgeAttrSig = sig;
+      this.bridgeAttrAt = now;
     }
   }
 

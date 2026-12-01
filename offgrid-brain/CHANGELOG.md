@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.36.1
+- **Bridge alert.** A new problem sensor, **Bridge** (`binary_sensor.offgrid_brain_bridge`),
+  turns on when no fresh SP PRO reading has arrived from the splink bridge for more than
+  `splink.alert_seconds` (default 120 s). Its attributes give the last fresh reading and
+  its age, the last read error (with the bridge's own reason, e.g. `HTTP 503: fast read
+  failed`), whether the bridge is `down` (nothing answers) or `degraded` (it answers but
+  the SP PRO reading doesn't advance), and the bridge's `/health` answer, in whatever
+  shape it comes (old, or splink 0.3.1's instant diagnostics).
+- With `splink.alert_notify` (on by default) the outage also raises a persistent
+  notification in Home Assistant, once per outage; when readings return it is replaced
+  by a short "bridge data back" note. Both settings are in Settings → SP PRO bridge.
+- The check runs on the fixed tick, apart from the evaluations, so it works when the
+  bridge is completely down. Safe mode is unchanged.
+
 ## 0.36.0
 - **Decides on fresh data.** The dispatch list is now walked as soon as the splink
   bridge's `/fast` window brings a newer reading (its timestamp advances), instead of

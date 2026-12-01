@@ -184,6 +184,22 @@ class SplinkPoller {
     this.onFresh = onFresh || null;
     this.fastAt = -Infinity;   // newest reading time seen on /fast (epoch ms)
     this.fullAt = -Infinity;   // newest reading time seen on the full document
+    // For the bridge alert (sources/bridgewatch.js). A fresh reading is the SP PRO's
+    // own reading time advancing (fast taken_at, or the full document's live_read_at):
+    // inverter readings alone don't count, since SoC is what the brain can't do without.
+    this.spProAt = -Infinity;      // newest SP PRO reading time seen (bridge clock)
+    this.lastFreshAt = null;       // when (our clock) a newer SP PRO reading last arrived
+    this.lastAnswerAt = null;      // when any url last sent an HTTP response, even an error
+    this.lastError = null;         // { at, kind, message }: the last failed read
+    this.startedAt = null;
+  }
+
+  /** Note an SP PRO reading time; counts as fresh when it advanced. */
+  _noteSpPro(atIso) {
+    const at = Date.parse(atIso);
+    if (!advanced(at, this.spProAt)) return;
+    this.spProAt = at;
+    this.lastFreshAt = Date.now();
   }
 
   /** The fast window is what drives decisions while it's on, supported and answering. */
@@ -200,7 +216,13 @@ class SplinkPoller {
     const t = setTimeout(() => ac.abort(), this.timeoutMs);
     try {
       const r = await fetch(url, { signal: ac.signal, redirect: "error" });
-      if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), { status: r.status });
+      this.lastAnswerAt = Date.now();
+      if (!r.ok) {
+        // The bridge says why (an SP PRO read error, "fast read failed"): keep it.
+        let why = "";
+        try { const b = await r.json(); why = (b && (b.error || (b.sp_pro && b.sp_pro.error))) || ""; } catch { /* not JSON */ }
+        throw Object.assign(new Error(`HTTP ${r.status}${why ? `: ${String(why).slice(0, 200)}` : ""}`), { status: r.status });
+      }
       const doc = await r.json();
       if (!isValid(doc)) throw new Error(`not a splink ${what}`);
       return doc;
@@ -225,6 +247,7 @@ class SplinkPoller {
     }
     if (!this.failing[kind]) log.warn(`splink: no bridge answered the ${kind} read (${errors.join("; ")})`);
     this.failing[kind] = true;
+    this.lastError = { at: Date.now(), kind, message: errors.join("; ") };
     return { notFound: notFound === this.urls.length };
   }
 
@@ -235,6 +258,9 @@ class SplinkPoller {
     if (this.source !== r.url) log.info(`splink: reading from ${r.url}`);
     this.source = r.url;
     this.doc = r.doc;
+    const sp = r.doc.sp_pro;
+    if (sp.healthy === false && sp.error) this.lastError = { at: Date.now(), kind: "full", message: `SP PRO: ${String(sp.error).slice(0, 200)}` };
+    this._noteSpPro(sp.live_read_at);
     const at = fullTakenAt(r.doc);
     if (advanced(at, this.fullAt)) {
       this.fullAt = at;
@@ -248,6 +274,7 @@ class SplinkPoller {
     const r = await this.firstAnswer("fast", "fast", (d) => d && d.taken_at && "battery_soc_percent" in d);
     if (r.doc) {
       this.fastDoc = r.doc;
+      this._noteSpPro(r.doc.taken_at);
       const at = fastTakenAt(r.doc);
       if (advanced(at, this.fastAt)) { this.fastAt = at; this._fresh("fast", at); }
       return true;
@@ -259,11 +286,34 @@ class SplinkPoller {
     return false;
   }
 
+  /** The bridge's own GET /health, for the alert's diagnostics. Any status counts
+      (it answers 503 while the SP PRO can't be read). Older bridges send
+      { status, sp_pro, sp_pro_connected }; splink 0.3.1+ adds instant diagnostics.
+      Returns { url, http, at, body } from the first url that answers, or null. */
+  async health(timeoutMs = 5000) {
+    for (const url of this.urls) {
+      const ac = new AbortController();
+      const t = setTimeout(() => ac.abort(), timeoutMs);
+      try {
+        const r = await fetch(new URL("health", url).href, { signal: ac.signal, redirect: "error" });
+        if (r.status === 404) continue;
+        const text = (await r.text()).slice(0, 8192);
+        let body;
+        try { body = JSON.parse(text); } catch { body = { status: text.trim().slice(0, 100) }; }
+        if (!body || typeof body !== "object" || Array.isArray(body)) body = { status: String(body) };
+        return { url, http: r.status, at: Date.now(), body };
+      } catch { /* try the next url */ }
+      finally { clearTimeout(t); }
+    }
+    return null;
+  }
+
   /** { soc, loadKw, batteryKw, pvKw, inverters[].powerKw } each as { value, ageSec }, the newer of fast and full. */
   get readings() { return combine(this.doc, this.fastDoc); }
 
   start() {
     if (!this.urls.length) return;
+    this.startedAt = Date.now();
     log.info(`splink bridge polling enabled: ${this.urls.join(" -> ")}, full every ${this.pollSeconds}s` +
              (this.fastSeconds ? `, fast window every ${this.fastSeconds}s` : ""));
     const every = (fn, sec) => {
