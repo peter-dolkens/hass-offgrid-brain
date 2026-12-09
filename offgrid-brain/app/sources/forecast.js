@@ -15,6 +15,7 @@
 const log = require("../log.js");
 
 const HOUR = 3600 * 1000;
+const STALE_WARN_MS = 3 * HOUR;   // matches main.js's fcFresh window
 
 /** Sum `energy/solar_forecast`'s {entry: {wh_hours: {iso: Wh}}} into [{t, kwh}] by hour. */
 function sumForecasts(result) {
@@ -67,14 +68,19 @@ class SolarForecast {
   }
 
   start() {
-    const run = () => this.refresh().catch((e) => log.debug("solar forecast refresh failed", e.message));
+    // Quiet while the last good forecast is recent; loud once it has gone stale, so a
+    // forecast that stops arriving shows in the log and not only on the timeline.
+    const run = () => this.refresh().catch((e) => {
+      const stale = !this.updated || Date.now() - this.updated > STALE_WARN_MS;
+      (stale ? log.warn : log.debug)("solar forecast refresh failed", e.message);
+    });
     this.timer = setInterval(run, this.refreshMs);
     run();
   }
   stop() { if (this.timer) clearInterval(this.timer); this.timer = null; }
 
   async refresh() {
-    if (!this.ha.ready) return;
+    if (!this.ha.ready) throw new Error("not connected to Home Assistant");
     const result = await this.ha.send({ type: "energy/solar_forecast" });
     const hourly = sumForecasts(result);
     const entries = Object.keys(result || {}).length;

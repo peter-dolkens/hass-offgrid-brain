@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.36.2
+- **Fix: the Home Assistant connection could stay down for good.** On 3 Dec 2026 HA
+  restarted and the brain's first reconnect failed its handshake. Node's WebSocket
+  fired `error` with no `close` after it, and only `close` scheduled a retry, so the
+  brain stayed cut off from HA for six days: no solar forecast ("no solar forecast:
+  projection assumes no sun"), frozen HA-mirrored sensors, no climate or notification
+  calls. MQTT and splink were unaffected, so nothing else looked wrong.
+  - `error` and `close` both schedule a reconnect, exactly one per socket.
+  - A watchdog redials any socket that hasn't completed the handshake within 60 s,
+    whatever its events said.
+  - Requests waiting on a socket that dies are rejected, and every request to HA
+    times out after 60 s, so nothing waits forever.
+  - Backoff resets only after a complete handshake, so a handshake that keeps
+    failing backs off to 30 s instead of retrying every second.
+- A solar forecast that stops arriving is now a warning in the log once the last good
+  one is over 3 h old (it was debug-only), and a refresh while HA is disconnected
+  counts as a failure instead of passing silently.
+
 ## 0.36.1
 - **Bridge alert.** A new problem sensor, **Bridge** (`binary_sensor.offgrid_brain_bridge`),
   turns on when no fresh SP PRO reading has arrived from the splink bridge for more than

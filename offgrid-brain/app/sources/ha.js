@@ -11,10 +11,16 @@
 const log = require("../log.js");
 
 const REFRESH_MS = 3 * 60 * 1000;   // last_reported refresh (see refreshReported)
+const HANDSHAKE_MS = 60 * 1000;     // connect → ready within this, or the watchdog redials
+const WATCHDOG_MS = 15 * 1000;
+const SEND_TIMEOUT_MS = 60 * 1000;  // no request waits longer than this for HA's answer
 
 class HAClient {
-  constructor({ url, token }) {
+  constructor({ url, token, WebSocketImpl, handshakeMs = HANDSHAKE_MS, watchdogMs = WATCHDOG_MS, sendTimeoutMs = SEND_TIMEOUT_MS }) {
     this.url = url || "ws://supervisor/core/websocket";
+    this.WebSocketImpl = WebSocketImpl || null;   // tests inject a fake
+    this.handshakeMs = handshakeMs; this.watchdogMs = watchdogMs; this.sendTimeoutMs = sendTimeoutMs;
+    this.stopped = false; this.retryTimer = null; this.watchdog = null; this.connectedAt = 0;
     this.token = token;
     this.ws = null;
     this.id = 1;
@@ -83,18 +89,36 @@ class HAClient {
     });
   }
 
+  /* Reconnection has to survive every way a socket can die. On 3 Dec 2026 HA
+     restarted, the first reconnect failed its handshake, and Node's WebSocket
+     fired "error" with no "close" after it. Retrying only on "close" left the
+     brain cut off from HA for six days. So:
+       - "close" and "error" both lead to _retry(), which schedules exactly one
+         reconnect per socket, whichever event comes first (or both);
+       - a watchdog drops and redials any socket that hasn't finished the
+         handshake within HANDSHAKE_MS, whatever its events did;
+       - requests waiting on a dead socket are rejected, and every request
+         times out, so nothing awaits forever. */
   connect() {
+    if (this.stopped) return;
+    if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
     log.info(`connecting to HA at ${this.url}`);
-    const ws = new WebSocket(this.url);
+    const Impl = this.WebSocketImpl || WebSocket;
+    let ws;
+    try { ws = new Impl(this.url); }
+    catch (e) { log.warn("HA socket could not be created", e.message); this.ws = null; return this._retry(null); }
     this.ws = ws;
+    this.connectedAt = Date.now();
+    this._startWatchdog();
 
     ws.addEventListener("message", (ev) => {
       let msg; try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === "auth_required") return ws.send(JSON.stringify({ type: "auth", access_token: this.token }));
       if (msg.type === "auth_invalid") { log.error("HA auth rejected", msg.message); return ws.close(); }
-      if (msg.type === "auth_ok") { this.backoff = 1000; return this._afterAuth(); }
+      if (msg.type === "auth_ok") return this._afterAuth();   // backoff resets only once fully ready
       if (msg.type === "result" && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
+        const { resolve, reject, timer } = this.pending.get(msg.id);
+        clearTimeout(timer);
         this.pending.delete(msg.id);
         return msg.success ? resolve(msg.result) : reject(new Error(JSON.stringify(msg.error)));
       }
@@ -104,15 +128,51 @@ class HAClient {
       }
     });
 
-    ws.addEventListener("close", () => {
-      this.ready = false;
-      if (this.refreshTimer) { clearInterval(this.refreshTimer); this.refreshTimer = null; }
-      const wait = Math.min(this.backoff, 30000);
-      log.warn(`HA socket closed — reconnecting in ${wait}ms`);
-      this.backoff *= 2;
-      setTimeout(() => this.connect(), wait);
-    });
-    ws.addEventListener("error", (e) => log.warn("HA socket error", e.message || "socket error"));
+    ws.addEventListener("close", () => this._retry(ws, "closed"));
+    ws.addEventListener("error", (e) => { log.warn("HA socket error", (e && e.message) || "socket error"); this._retry(ws, "errored"); });
+  }
+
+  /** Give up on `ws` (if it is still the current socket) and schedule one reconnect. */
+  _retry(ws, why = "failed") {
+    if (ws && ws !== this.ws) return;          // an old socket's late event: already handled
+    if (ws && ws._retried) return;             // close after error (or vice versa)
+    if (ws) ws._retried = true;
+    this.ready = false;
+    if (this.refreshTimer) { clearInterval(this.refreshTimer); this.refreshTimer = null; }
+    this._failPending(new Error(`HA socket ${why}`));
+    if (ws) { try { ws.close(); } catch { /* already closing */ } }
+    if (this.stopped || this.retryTimer) return;
+    const wait = Math.min(this.backoff, 30000);
+    log.warn(`HA socket ${why} — reconnecting in ${wait}ms`);
+    this.backoff = Math.min(this.backoff * 2, 30000);
+    this.retryTimer = setTimeout(() => { this.retryTimer = null; this.connect(); }, wait);
+    if (this.retryTimer.unref) this.retryTimer.unref();
+  }
+
+  _failPending(err) {
+    for (const { reject, timer } of this.pending.values()) { clearTimeout(timer); reject(err); }
+    this.pending.clear();
+  }
+
+  /** Redial a socket that hasn't completed the handshake in time, whatever its events said. */
+  _startWatchdog() {
+    if (this.watchdog) return;
+    this.watchdog = setInterval(() => {
+      if (this.stopped || this.ready || this.retryTimer) return;
+      if (Date.now() - (this.connectedAt || 0) < this.handshakeMs) return;
+      log.warn(`HA not ready ${Math.round((Date.now() - this.connectedAt) / 1000)}s after connecting — redialling`);
+      this._retry(this.ws, "stalled");
+    }, this.watchdogMs);
+    if (this.watchdog.unref) this.watchdog.unref();
+  }
+
+  stop() {
+    this.stopped = true;
+    for (const t of [this.retryTimer, this.refreshTimer]) if (t) clearTimeout(t);
+    if (this.watchdog) clearInterval(this.watchdog);
+    this.retryTimer = this.refreshTimer = this.watchdog = null;
+    this._failPending(new Error("HA client stopped"));
+    if (this.ws) { try { this.ws.close(); } catch { /* ignore */ } }
   }
 
   _store(entityId, st) {
@@ -133,6 +193,7 @@ class HAClient {
       const all = await this.send({ type: "get_states" });
       for (const st of all) if (this.watch.has(st.entity_id)) this._store(st.entity_id, st);
       this.ready = true;
+      this.backoff = 1000;
       // A sensor re-reporting the same value fires no state_changed, and Home
       // Assistant's state_reported events can't be subscribed to without a filter.
       // So the mirror's last_reported times are refreshed from get_states every few
@@ -158,10 +219,16 @@ class HAClient {
 
   send(payload) {
     return new Promise((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return reject(new Error("socket not open"));
+      if (!this.ws || this.ws.readyState !== 1 /* OPEN */) return reject(new Error("socket not open"));
       const id = this.id++;
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ ...payload, id }));
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        reject(new Error(`HA did not answer ${payload.type} within ${this.sendTimeoutMs / 1000}s`));
+      }, this.sendTimeoutMs);
+      if (timer.unref) timer.unref();
+      this.pending.set(id, { resolve, reject, timer });
+      try { this.ws.send(JSON.stringify({ ...payload, id })); }
+      catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e); }
     });
   }
 
