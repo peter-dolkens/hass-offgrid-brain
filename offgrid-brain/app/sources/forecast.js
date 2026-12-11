@@ -68,11 +68,15 @@ class SolarForecast {
   }
 
   start() {
+    this.startedAt = Date.now();
     // Quiet while the last good forecast is recent; loud once it has gone stale, so a
     // forecast that stops arriving shows in the log and not only on the timeline.
     const run = () => this.refresh().catch((e) => {
+      // At startup the first run races the HA handshake; onReady refreshes as soon as
+      // HA is up, so a not-yet-connected first attempt isn't worth a warning.
+      const starting = !this.updated && Date.now() - this.startedAt < 60 * 1000;
       const stale = !this.updated || Date.now() - this.updated > STALE_WARN_MS;
-      (stale ? log.warn : log.debug)("solar forecast refresh failed", e.message);
+      (stale && !starting ? log.warn : log.debug)("solar forecast refresh failed", e.message);
     });
     this.timer = setInterval(run, this.refreshMs);
     run();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.36.3
+- Add-on icon and logo, shown in Settings → Apps.
+- No more "solar forecast refresh failed: not connected to Home Assistant" warning at
+  startup: the first refresh races the HA handshake, and the forecast loads as soon as
+  HA is ready. It still warns if the forecast goes stale later.
+
 ## 0.36.2
 - **Fix: the Home Assistant connection could stay down for good.** On 3 Dec 2026 HA
   restarted and the brain's first reconnect failed its handshake. Node's WebSocket
